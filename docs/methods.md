@@ -1,261 +1,194 @@
-# MKV-RL: Formal Method Descriptions
+# MKV-RL: Method Descriptions
 
-## MDP and Notation
+## Notation
 
-**MDP.** A prompt x = (x_1, ..., x_n) is given. The agent generates a reasoning trajectory tau = (a_1, ..., a_T) autoregressively. The state at time t is s_t = (x, a_1, ..., a_{t-1}). The action a_t is a token from vocabulary V. A binary reward R(tau) in {0, 1} is given at the terminal state.
+- **Prompt**: $x = (x_1, \ldots, x_P)$, P tokens (system + user + chat template)
+- **Trajectory**: $\tau = (a_1, \ldots, a_T)$, T assistant tokens generated autoregressively
+- **Policy**: $\pi_\theta(a_t | \text{context}_t)$ — transformer with parameters $\theta$
+- **Reward**: $R(\tau) \in \{0, 1\}$ — binary, from rg-mix-env rubric on final answer
+- **Window**: W = 4096 - P assistant tokens (first window capacity)
+- **Stride**: G = 512 tokens dropped per compaction event
+- **GRPO**: Group Relative Policy Optimization with prime-rl defaults
 
-**Policy.** A transformer with parameters theta defines pi_theta(a_t | s_t). Internally the transformer maintains KV cache states, but these are deterministic functions of (x, a_{<t}, theta) and are internal to pi_theta — they are NOT part of the MDP state.
-
-**GRPO objective.** Given G rollouts {tau^(i)} from prompt x under pi_{theta_old}, with advantages A^(i) = (R(tau^(i)) - mean_j R(tau^(j))) / (std_j R(tau^(j)) + eps), the GRPO loss is:
-
-  L_GRPO(theta) = -(1/G) sum_i A^(i) sum_t min(rho_t A^(i), clip(rho_t, 1-eps, 1+eps) A^(i))
-                  + beta * D_KL(pi_theta || pi_ref)
-
-where rho_t = pi_theta(a_t | s_t) / pi_{theta_old}(a_t | s_t).
-
-**Gradient structure.** For all four algorithms:
-
-  grad_theta L = A * sum_t grad_theta log pi_theta(a_t | context_t)
-
-The algorithms differ only in (a) what context_t contains, and (b) which gradient paths through theta are preserved or severed.
-
-**Chunking.** All bounded-context algorithms divide tau into chunks of G tokens. A sliding window of C KV entries is maintained. At any time, the model sees C + G positions. After processing G new tokens, the oldest G entries are evicted and the newest C entries are retained.
+The 4 algorithms differ in:
+1. **What context_t contains** during inference (full history vs bounded window)
+2. **How KV state is carried** across windows (text vs KV tensors vs nothing)
+3. **Which gradient paths** exist during training (G_local only vs G_local + G_distal)
 
 ---
 
 ## Algorithm 1: Full Context (Upper Bound)
 
-### Policy
-pi_FC(a_t | s_t) = softmax(f_theta(x, a_1, ..., a_{t-1}))_{a_t}
+### Inference
+Standard autoregressive generation with full causal attention over all previous tokens:
 
-Standard causal attention over ALL previous tokens. No truncation.
+$$\pi_\text{FC}(a_t | s_t) = \text{softmax}(f_\theta(x, a_1, \ldots, a_{t-1}))_{a_t}$$
 
-### Attention Mask
-Lower-triangular causal: M[i,j] = 0 if j <= i, -inf otherwise.
+No windowing, no compaction. Maximum context: 16k tokens.
+
+### Training
+Single forward pass with standard causal mask. flash_attn_varlen (efficient).
 
 ### Gradient
-Full gradient: G_local + G_distal through all T positions. No truncation.
-
-### Pseudocode
-```
-FULL_CONTEXT_TRAIN_STEP(theta, x, tau, A_hat):
-    logits = transformer_forward(theta, tau, causal_mask)  # (T, V)
-    log_probs = sum_t log_softmax(logits[t])[a_{t+1}]
-    loss = -A_hat * log_probs  # + clipping, KL
-    loss.backward()
-    optimizer.step()
-```
+Full gradient through all T positions: $G_\text{local} + G_\text{distal}$ everywhere.
 
 ### Complexity
-- Attention FLOPs: O(T^2 * d)
-- KV cache: O(T * L * d)
-- Activation memory: O(T^2 * L * H) without checkpointing
-
-### Information Loss
-None. This is the upper bound.
+- Attention: $O(T^2 \cdot d)$
+- KV cache: $O(T \cdot L \cdot d)$
 
 ---
 
-## Algorithm 2: Delethink (Markovian Thinker, arXiv 2510.06557)
+## Algorithm 2: Markovian Thinker (Token-Space Sliding Window)
 
-### Policy
-At chunk k, context is: last m tokens from previous chunk (re-encoded from text) + tokens generated so far in current chunk.
+### Inference
+Maintains a sliding window of 4096 total tokens (prompt + completions). Operates entirely in **token space** — no text decoding/re-encoding.
 
-  pi_DT(a_t | s_t) = softmax(f_theta(text_carry, a_{kG+1}, ..., a_{t-1}))_{a_t}
+**Window loop**:
+1. Window 0: Generate up to W = 4096 - P assistant tokens
+2. If window full: drop first G=512 completion token IDs
+3. Build next prompt: `original_prompt_ids + retained_completion_ids`
+4. Send to vLLM via `/v1/chat/completions/tokens` (pre-tokenized endpoint)
+5. Generate G new tokens to refill window
+6. Repeat until EOS or 16k total tokens
 
-Each chunk is a FRESH forward pass. KV cache wiped and rebuilt from text.
+**KV cache is NOT reused** — each window is a fresh vLLM generation call. The retained tokens are re-encoded from scratch.
 
-### Attention Mask
-Standard causal within each chunk over m + G positions. Block-diagonal across chunks — NO attention between chunks.
+At window $k$, the model sees:
+
+$$\pi_\text{MT}(a_t | s_t) = \text{softmax}(f_\theta(\text{prompt\_ids}, \text{retained\_ids}, a_{kG+1}, \ldots, a_{t-1}))_{a_t}$$
+
+### Training
+**Branching strategy**: Each complete window becomes a separate TrainingSample.
+
+- Window $k$'s `prompt_ids` = `original_prompt_ids + retained_completion_ids` (token concat)
+- Window $k$'s `completion_ids` = newly generated tokens in that window
+- All windows receive the terminal reward
+- Standard causal forward per sample (within 4096 tokens)
+- No trainer modifications needed
 
 ### Gradient
 
-  grad_theta L = A * sum_k G_local^(k)
+$$\nabla_\theta L = A \sum_k G_\text{local}^{(k)}$$
 
-No G_distal term. Each chunk's gradient is independent. The only cross-chunk learning signal comes from the shared parameters theta processing both retained text tokens and new tokens — but there is no gradient through the carried state.
-
-### Pseudocode
-```
-DELETHINK_TRAIN_STEP(theta, x, tau, A_hat, m, G):
-    for k = 0 to N-1:
-        kv_cache = empty
-        if k > 0:
-            retained = tau[k*G - m : k*G]
-            _ = transformer_forward(theta, retained, kv_cache)  # prefill
-        for t in chunk k:
-            logits_t = forward(theta, a_t, kv_cache)
-            log_prob += log_softmax(logits_t)[a_t]
-        chunk_loss = -A_hat * chunk_log_prob
-        chunk_loss.backward()  # independent per chunk
-    optimizer.step()
-```
-
-### Complexity
-- Attention FLOPs per token: O((m + G) * d)
-- KV cache: O((m + G) * L * d) per chunk (constant)
-- Activation memory: O((m + G)^2 * L * H) per chunk (constant)
+No $G_\text{distal}$ — each window's gradient is independent. Cross-window learning signal comes only from shared parameters $\theta$.
 
 ### Information Loss
-- **Representational**: Text tokens carry m * log2(V) bits. KV representations carry orders of magnitude more (floating-point vectors with full transformer features).
-- **Gradient**: No cross-chunk gradient. Cannot learn to improve the text summary for downstream chunks.
+- **Representational**: Retained tokens are just integer IDs. Re-encoding reconstructs KV from scratch, losing emergent intermediate representations that the transformer built up during the discarded prefix.
+- **Gradient**: No cross-chunk gradient flow.
 
 ---
 
 ## Algorithm 3: MKV-Detached (KV State, No Cross-Chunk Gradients)
 
-### Policy
-At chunk k, context is: C KV entries (detached) from previous chunk + new tokens.
+### Inference
+Same sliding window as Algorithm 2, but **KV entries are preserved** across windows.
 
-  pi_DET(a_t | s_t) = softmax(f_theta(sg[K^(k), V^(k)], a_{kG+1}, ..., a_{t-1}))_{a_t}
+When the 4096-token window fills:
+1. **KV eviction**: Copy last C = W - G assistant KV entries to overwrite prefix positions
+   - `new_K[P:P+C] = old_K[P+G:P+W]` (simple contiguous `torch.copy_`)
+   - Zero stale positions beyond new seq_len
+   - Update `position_offset += G` for RoPE
+2. Continue generating from retained KVs (no re-encoding)
 
-where sg[.] denotes stop-gradient (detach). The KV state provides context but no gradient flows through it.
+Cost of eviction: ~0.1ms on A100 (paged block gather/scatter for retained KV entries).
 
-### Attention Mask
-Token i in chunk k attends to: C retained KV entries (columns 0..C-1) + causal within current chunk (columns C..C+i). Window of C + G positions.
+At window $k$:
+
+$$\pi_\text{DET}(a_t | s_t) = \text{softmax}(f_\theta(\text{sg}[K^{(k)}, V^{(k)}], a_{kG+1}, \ldots, a_{t-1}))_{a_t}$$
+
+where $\text{sg}[\cdot]$ = stop-gradient (detach in training).
+
+### Training
+**Interleaved strategy** with segmented forward:
+1. Full trajectory as single TrainingSample (prompt_ids + all completion_ids)
+2. `segmented_forward_detached()` processes each segment:
+   - Forward with `past_key_values` (use_cache=True)
+   - Between segments: drop prefix KV, `.detach()` remaining
+   - Boundary token overlap (last token of segment N = first of N+1)
+3. FSDP sync via dummy forwards for variable segment counts
 
 ### Gradient
 
-  grad_theta L = A * sum_k G_local^(k)
+$$\nabla_\theta L = A \sum_k G_\text{local}^{(k)}$$
 
-SAME gradient structure as Delethink — no G_distal. But the forward pass is different: the model attends to rich KV representations rather than re-encoded text.
+Same structure as Algorithm 2 — no $G_\text{distal}$. But the forward pass uses rich KV representations rather than re-encoded text.
 
-**What is gained over Delethink (at identical gradient cost):** Richer context — KV carries ~150MB of floating-point features per boundary vs ~2KB of text tokens.
+**What is gained over Algorithm 2**: Richer context — KV carries full-precision transformer features (hundreds of MB per boundary) vs text tokens (a few KB of integer token IDs).
 
-**What is lost compared to MKV-Mask:** No G_distal. Cannot learn to improve the KV representations for downstream use.
-
-### Pseudocode
-```
-MKV_DETACHED_TRAIN_STEP(theta, x, tau, A_hat, C, G):
-    kv_state = None
-    for k = 0 to N-1:
-        kv_cache = empty
-        if kv_state is not None:
-            kv_cache.seed(detach(kv_state))
-        for t in chunk k:
-            logits_t = forward(theta, a_t, kv_cache)
-            log_prob += log_softmax(logits_t)[a_t]
-        chunk_loss = -A_hat * chunk_log_prob
-        chunk_loss.backward()
-        kv_state = extract_last_C(kv_cache)
-    optimizer.step()
-```
-
-### Complexity
-Same as Delethink: O((C + G) * d) per token, O((C + G)^2 * L * H) activation per chunk.
-
-### Information Loss
-- **Gradient loss** (same as Delethink): No cross-chunk gradient.
-- **Representational loss** (much less): KV representations carry full-precision transformer features.
+**What is lost vs Algorithm 4**: No $G_\text{distal}$. Cannot learn to improve KV representations for downstream use.
 
 ---
 
-## Algorithm 4: MKV-Mask (Full Differentiable KV State)
+## Algorithm 4: MKV-Full (Differentiable KV State)
 
-### Policy
-Single forward pass over entire trajectory with chunked sliding window mask:
+### Inference
+**IDENTICAL to Algorithm 3.** Same KV eviction, same window loop. Same generated trajectories.
 
-  pi_MKV(a_t | s_t) = softmax(f_theta^mask(x, a_1, ..., a_{t-1}))_{a_t}
+### Training
+Single forward pass over the **entire trajectory** with a custom **block sliding window attention mask**.
 
-where f_theta^mask applies the chunked sliding window attention mask.
+The mask ensures each token sees exactly the same context it had during inference, but without `.detach()` — gradients flow through retained KV entries between chunks.
 
-### Attention Mask
+### Block Sliding Window Mask
 
-Token i in chunk k_i = floor(i / G) can attend to positions [l(i), i] where:
+For assistant token $a_t$ at absolute position $p = P + t$:
 
-  l(i) = max(0, k_i * G - C)
+**Window index**: $k = 1$ if $t < W$, else $k = 2 + \lfloor(t - W) / G\rfloor$
 
-The mask:
+**Visible start** (assistant tokens): $v_s = (k-1) \cdot G$
 
-  M[i,j] = 0    if l(i) <= j <= i
-          = -inf otherwise
+**Mask**: Token at position $i$ can attend to position $j$ iff:
+- $j \leq i$ (causal), AND
+- $j < P$ (prompt — always visible), OR $j \geq P + v_s(i)$ (within assistant window)
 
-This is a chunked sliding window: the window slides by G every G tokens. Each token sees at most C + G positions.
-
-**Vectorized construction:**
+**Vectorized construction** (FlexAttention `mask_mod`):
 ```python
-def build_mkv_mask(seq_len, C, G, device, dtype):
-    min_val = torch.finfo(dtype).min
-    rows = torch.arange(seq_len, device=device)
-    cols = torch.arange(seq_len, device=device)
-    k = torch.clamp(rows - C, min=0) // G
-    window_start = k * G
-    visible = (cols[None, :] >= window_start[:, None]) & (cols[None, :] <= rows[:, None])
-    mask = torch.where(visible, torch.tensor(0.0, dtype=dtype, device=device),
-                       torch.tensor(min_val, dtype=dtype, device=device))
-    return mask[None, None, :, :]  # (1, 1, S, S)
+def mask_mod(b, h, q_idx, kv_idx):
+    causal = kv_idx <= q_idx
+    t = q_idx - P  # assistant token index
+    k = torch.where(t < W, torch.ones_like(t), 2 + (t - W) // G)
+    vs = P + (k - 1) * G
+    vs = torch.where(q_idx < P, torch.zeros_like(vs), vs)
+    return causal & ((kv_idx < P) | (kv_idx >= vs))
 ```
+
+This is compiled by `create_block_mask` and never materializes the full $S \times S$ matrix.
 
 ### Gradient
 
-Since this is a single forward pass with no detach operations:
+$$\nabla_\theta \log \pi_\text{MKV}(a_t | s_t) = G_\text{local}(t) + G_\text{distal}(t)$$
 
-  grad_theta log pi_MKV(a_t | s_t) = G_local(t) + G_distal(t)
+$G_\text{distal}(t)$ flows backward through retained KV entries:
 
-**G_local(t):** Gradient through the direct computation at position t (within its chunk).
+$$G_\text{distal}(t) = \sum_l \sum_{j \in \text{retained}} \frac{\partial \log \pi_t}{\partial K_j^l} \frac{\partial K_j^l}{\partial \theta} + \frac{\partial \log \pi_t}{\partial V_j^l} \frac{\partial V_j^l}{\partial \theta}$$
 
-**G_distal(t):** Gradient flowing backward through the KV representations:
+This chain extends recursively through earlier chunks — equivalent to BPTT with $K = \infty$.
 
-  G_distal(t) = sum_l sum_{j in retained} (d log pi_t / d K_j^l)(dK_j^l / d theta)
-              + (d log pi_t / d V_j^l)(dV_j^l / d theta)
+### Proof: MKV-Full = Blockwise BPTT (K = infinity)
 
-This chain extends recursively through earlier chunks: the gradient from chunk k flows through the C retained KV entries to chunk k-1, then through its retained KV entries to k-2, etc. This is equivalent to BPTT through the KV state with K = infinity.
+**Claim**: A single forward pass with the block sliding window mask produces identical logits and identical gradients to block-by-block processing where KV state flows between blocks without detach.
 
-### Which Algorithms Have Which Gradient Terms
+**Step 1 (Forward equivalence)**: Under the mask, token $t$ in chunk $k$ attends to positions $[l(t), t]$. These positions' hidden states were computed by the same layers with the same parameters. Same inputs, same visible positions → same hidden states → same logits. By induction on layers.
 
-| Algorithm      | G_local | G_distal |
-|---------------|:-------:|:--------:|
-| Full Context   | Yes     | Yes (all T positions) |
-| Delethink      | Yes     | No       |
-| MKV-Detached   | Yes     | No       |
-| MKV-Mask       | Yes     | Yes (through C retained KV entries per boundary) |
+**Step 2 (Gradient equivalence)**: Both define the same function $\theta \to \{\text{logits}_t\}$. Same computation DAG → same gradient. Block boundaries are an implementation detail; the mask approach is a single DAG, blockwise with $K=\infty$ is the same DAG.
 
-### Pseudocode
-```
-MKV_MASK_TRAIN_STEP(theta, x, tau, A_hat, C, G):
-    mask = build_mkv_mask(len(tau), C, G, device, dtype)
-    logits = transformer_forward_with_mask(theta, tau, mask)
-    log_probs = sum_t log_softmax(logits[t])[a_{t+1}]
-    loss = -A_hat * log_probs  # + clipping, KL
-    loss.backward()  # gradients flow through ALL positions
-    optimizer.step()
-```
-
-### Complexity
-- Attention FLOPs: O(T * (C + G) * d) — same as Algorithms 2-3
-- Activation memory: O(T * (C + G) * L * H) for full graph, or O((C+G)^2 * H) per layer with checkpointing
-- Backward FLOPs: ~5x forward (block + layer checkpointing recomputation)
-
-### Information Loss
-- **Attention-pattern loss** (same as 2-3): Each token sees C + G positions, not all T.
-- **Gradient loss**: NONE within the window. Full G_distal term preserved.
+**Step 3 (Why detach matters)**: Inserting `.detach()` severs edges from chunk $k-1$'s KV to $\theta$. Algorithm 3 = Algorithm 4 with all cross-chunk edges severed. Truncation depth $K$: detach every $K$ chunks. $K=1$ → Algorithm 3. $K=\infty$ → Algorithm 4.
 
 ---
 
-## Proof: MKV-Mask = Blockwise BPTT with K = infinity
+## Gradient Comparison
 
-**Claim.** A single forward pass with the MKV mask produces identical logits and identical gradients to block-by-block processing where KV state flows between blocks without detach.
+| Algorithm | $G_\text{local}$ | $G_\text{distal}$ | State type |
+|-----------|:-:|:-:|---|
+| Full Context | Yes | Yes (all T positions) | Full KV (unrestricted) |
+| Markovian Thinker | Yes | No | Text tokens (re-encoded) |
+| MKV-Detached | Yes | No | KV tensors (detached) |
+| MKV-Full | Yes | Yes (through retained KV per boundary) | KV tensors (differentiable) |
 
-**Proof sketch.**
-
-**Step 1 (Forward equivalence).** Token t in chunk k attends to positions [l(t), t]. Under the mask, these positions' hidden states were computed by the same transformer layers with the same parameters. Under blockwise processing, the KV entries at those same positions were computed by the same layers during their respective blocks. The causal context for each position is identical in both cases. By induction on layers: same input, same parameters, same visible positions → same hidden states → same logits.
-
-**Step 2 (Gradient equivalence).** Both procedures define the same function theta → {logits_t}. The mask approach is a single computation DAG. The blockwise approach with K=infinity is the SAME DAG — block boundaries are an implementation detail. The .clone() used in KV extraction creates CloneBackward nodes that preserve gradient flow. torch.utils.checkpoint replaces activations with recomputation but does not change the mathematical gradient. Same DAG → same gradient.
-
-**Step 3 (Why detach matters).** Inserting detach() at block boundaries severs edges in the DAG: the edges from chunk k-1's KV entries back to theta. This removes G_distal. Algorithm 3 (MKV-Detached) = MKV-Mask with all cross-chunk edges severed. Algorithm 4 (MKV-Mask) preserves them.
-
-**Corollary (Truncated BPTT).** With truncation depth K, detach every K chunks. Gradient from chunk k flows back at most K-1 boundaries. K=1 gives Algorithm 3. K=infinity gives Algorithm 4.
+All 4 algorithms produce **unbiased** policy gradient estimators for their respective policies' GRPO objective. They differ in the policy (bounded vs full context), the state representation (text vs KV), and the gradient paths.
 
 ---
 
 ## Why the Policy Gradient Theorem Applies
 
-The MDP state is s_t = (x, a_{<t}) — the full token history. This does NOT depend on theta. The KV cache is a deterministic function of (s_t, theta) — it is internal to pi_theta, like an RNN's hidden state.
-
-The policy gradient theorem requires: pi_theta(a_t | s_t) is differentiable in theta for fixed s_t. This holds for all four algorithms — they are all compositions of smooth operations (embeddings, linear projections, softmax, layer norm, attention).
-
-All four algorithms produce UNBIASED policy gradient estimators for their respective policy's GRPO objective. They differ in:
-1. **What context_t contains** (full history vs bounded window vs text carry)
-2. **Which gradient paths exist** (G_local only vs G_local + G_distal)
-3. **Gradient variance** (more paths → lower variance, per SVG/SHAC theory)
-
-The gradient is never biased. The policy is different (bounded context vs full), so the objective function is different, but each algorithm correctly optimizes its own objective.
+The MDP state $s_t = (x, a_{<t})$ is independent of $\theta$. The KV cache is a deterministic function of $(s_t, \theta)$ — internal to $\pi_\theta$, like an RNN hidden state. All 4 algorithms define differentiable policies, so standard policy gradient theory applies. Each correctly optimizes its own objective (the policies differ, not the gradient estimator's validity).

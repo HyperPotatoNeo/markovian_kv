@@ -1,0 +1,56 @@
+# RG-Mix Full Fine-Tuning Baseline
+# Qwen3-4B-Instruct on 5 hard reasoning-gym tasks (inverse pass@1 weighting)
+# 2 inference + 2 trainer GPUs, 600 steps, no LoRA
+#
+# Run: rl @ experiments/rg_mix/rl_fullft.toml
+
+trainer_gpu_ids = [2, 3]
+inference_gpu_ids = [0, 1]
+
+max_steps = 600
+seq_len = 4096
+output_dir = "/pscratch/sd/s/siddart2/prime-rl/outputs/rg_mix_fullft"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 100
+
+[wandb]
+project = "rg-mix-rl"
+name = "qwen3-4b-rg-mix-fullft-v1"
+
+# Full FT — no LoRA
+[trainer.model]
+impl = "hf"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.optim]
+lr = 1e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 512
+rollouts_per_example = 8
+
+[orchestrator.sampling]
+max_tokens = 3584
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "rg-mix-env"
+args = { num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }
+
+[inference]
+
+[inference.model]
+max_model_len = 4096
+
+[inference.parallel]
+dp = 2

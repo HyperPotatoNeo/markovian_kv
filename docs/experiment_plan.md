@@ -1,220 +1,185 @@
 # MKV-RL Experiment Plan
 
-## Executive Summary
+## Research Question
 
-Compare 4 RL training algorithms on GSM8K math reasoning to answer:
 **Do cross-chunk gradients through KV state help RL training?**
 
-Key comparison: **MKV-Mask vs MKV-Detached** — same KV state, same window, different gradient flow. If MKV-Mask wins, analytical gradients through KV state provide value beyond REINFORCE.
+Key comparison: **MKV-Full vs MKV-Detached** — same KV state, same window, different gradient flow. If MKV-Full wins, analytical gradients through KV state provide value beyond REINFORCE.
 
 ---
 
-## 1. Task and Model
+## Task and Model
 
-**Task:** GSM8K (Grade School Math, 8.5K problems)
-- Training: 7,473 problems
-- Evaluation: 1,319 problems (full test set)
-- Reward: binary exact match on \boxed{} answer
-- Reasoning length: typically 200-800 tokens of chain-of-thought
+**Task**: rg-mix-env — weighted mix of 5 reasoning_gym tasks:
+| Task | pass@1 (Qwen3-4B) | Weight (1/pass@1) |
+|------|:---:|:---:|
+| arc_1d | 0.40 | 2.5 |
+| sokoban_hard | 0.31 | 3.2 |
+| countdown_7 | 0.30 | 3.3 |
+| zebra_puzzles_7 | 0.25 | 4.0 |
+| cryptarithm | 0.19 | 5.3 |
 
-**Model:** Qwen3-4B-Instruct-2507
-- Start from SFT checkpoint (Phase 2d, step 3000)
-- All 4 algorithms start from identical weights
-- 4B is large enough for reasoning, small enough for RL (fits 4 A100s)
+Harder tasks get more training samples (inverse pass@1 weighting).
 
-**Why GSM8K:** Delethink uses it as primary benchmark. Problems are 2-4 chunks at C=1024, forcing state carry. Binary reward is clean signal for comparing gradient methods.
+**Model**: Qwen3-4B-Instruct-2507
+- 36 layers, hidden_size=2560, GQA (32 Q heads, 8 KV heads), head_dim=128
+- 4B parameters, bf16
+
+**Why these tasks**: Multi-step reasoning requiring 200-2000+ tokens of chain-of-thought. With window=4096 and stride=512, problems naturally span multiple windows, forcing state carry.
 
 ---
 
-## 2. Algorithm Configurations
+## Algorithm Configurations
 
-| Parameter | Full Context | Delethink | MKV-Detached | MKV-Mask |
+| Parameter | Full Context | Markov Thinker | MKV-Detached | MKV-Full |
 |-----------|:---:|:---:|:---:|:---:|
-| Context | Full causal | Per-chunk (m+G) | Window (C+G) | Window (C+G) |
-| C (window) | N/A | N/A | 1024 | 1024 |
-| G (chunk/growth) | N/A | 256 (summary) | 512 | 512 |
-| m (text carry) | N/A | 512 | N/A | N/A |
-| P (compaction) | N/A | N/A | 128 | 128 |
-| Cross-chunk grad | Full | None | None | Full BPTT |
-| State type | Full KV | Text | KV (detached) | KV (differentiable) |
-| max_gen_tokens | 4096 | 4096 | 4096 | 4096 |
+| Window (total) | N/A (16k) | 4096 | 4096 | 4096 |
+| Stride (G) | N/A | 512 | 512 | 512 |
+| Max total tokens | 16384 | 16384 | 16384 | 16384 |
+| KV reuse | Full | None (re-encode) | Yes (evict prefix) | Yes (evict prefix) |
+| Cross-chunk grad | Full | None | None (detach) | Full BPTT |
+| State type | Full KV | Token IDs | KV (detached) | KV (differentiable) |
+| Training strategy | interleaved | branching | interleaved | interleaved |
+| Trainer forward | single pass, 16k | per-window, 4096 | segmented + detach | single pass, 16k |
+| Attention (trainer) | flash_attn_varlen | flash_attn_varlen | flash_attn_varlen | flex_attention |
 
 ---
 
-## 3. RL Hyperparameters (GRPO, Same for All)
+## GRPO Hyperparameters
 
-| Parameter | Value | Notes |
-|-----------|-------|-------|
-| Group size | 8 | 8 completions per prompt |
-| Learning rate | 1e-6 | Conservative (10x below SFT) |
-| KL coefficient | 0.01 | Soft penalty to SFT reference |
-| Batch size (prompts) | 16 | × 8 completions = 128 sequences/step |
-| Gradient accumulation | 4 | Effective 64 prompts per gradient step |
-| Max steps | 500 | ~4 epochs over GSM8K train |
-| Eval every | 50 steps | 10 evaluation checkpoints |
-| Warmup | 20 steps | Linear LR warmup |
-| Entropy bonus | 0.01 | Prevent premature collapse |
-| Clip epsilon | 0.2 | Standard PPO/GRPO |
-| Sampling temp | 0.7 | For rollouts |
-| Eval temp | 0.0 | Greedy decoding |
-| Seeds | 42, 137, 999 | 3 seeds for confidence intervals |
+Use **prime-rl defaults** for all loss parameters across all 4 methods.
+
+| Parameter | Value | Source |
+|-----------|-------|--------|
+| Group size (rollouts_per_example) | 8 | Config |
+| Learning rate | 1e-6 | Config |
+| Batch size (total sequences/step) | 128 | Config |
+| Loss params (kl_tau, adv_tau, etc.) | prime-rl defaults | NOT overridden |
+| Gradient clipping (max_norm) | 1.0 | Config |
+| LR scheduler | linear warmup | warmup_steps=20 |
+| Sampling temperature | 0.7 | For rollouts |
+| Eval temperature | 0.0 | Greedy |
+| Max steps | 500 | Config |
+| Eval interval | 50 steps | Config |
+| Checkpoint interval | 50 steps | Config |
 
 ---
 
-## 4. Controlled Variables
+## Controlled Variables
 
-**Identical across all 4 algorithms:**
-- Base model, SFT checkpoint, training data, data ordering
-- GRPO group size, learning rate, KL reference, clip range
-- Max generation tokens, evaluation protocol, random seeds
+**Identical across all 4 methods:**
+- Base model, training data, data ordering
+- GRPO group size, learning rate, all loss parameters
+- Max total generation tokens (16k), evaluation protocol, random seeds
 - Hardware (A100-80GB), precision (bf16)
 
 **What varies (ONLY these):**
-- Attention pattern (full causal vs per-chunk vs sliding window)
-- State representation (full KV vs text vs compacted KV)
+- Attention pattern (full causal vs per-chunk vs sliding window mask)
+- State representation (full KV vs text tokens vs evicted KV)
 - Cross-chunk gradient flow (full vs none)
+- Training strategy (interleaved vs branching)
 
 ---
 
-## 5. Metrics
+## Compute Budget
 
-### Primary
-1. **GSM8K test accuracy (%)** — at steps 0, 50, 100, ..., 500. Mean +/- std across 3 seeds.
+### Per-Run Setup
+- 2 nodes × 4 A100-80GB = 8 GPUs per run
+- Node 0: 4 GPUs for vLLM inference (DP=4)
+- Node 1: 4 GPUs for FSDP trainer
 
-### Secondary
-2. **Training reward curve** — mean reward per step (learning speed)
-3. **Gradient variance** — empirical variance of policy gradient across different GRPO groups for same prompts. MKV-Mask should have lower variance.
-4. **Cross-chunk accuracy** — accuracy on problems requiring >1 chunk. Isolates state carry quality.
-5. **GPU-hours to X%** — compute efficiency comparison
-6. **KL divergence** — drift from SFT reference (reward hacking detection)
-7. **Generation length** — detect length exploitation
+### Estimated Costs
+| Algorithm | Time/step (est.) | Total (500 steps) |
+|-----------|:---:|:---:|
+| Full Context | ~90s | ~12.5 hrs |
+| Markov Thinker | ~60s | ~8.3 hrs |
+| MKV-Detached | ~65s | ~9 hrs |
+| MKV-Full | ~80s | ~11 hrs |
 
----
-
-## 6. Ablations
-
-### 6.1 BPTT Depth Sweep (on MKV architecture, seed=42)
-| K | Description |
-|---|-------------|
-| 1 | = MKV-Detached (no cross-chunk gradient) |
-| 2 | Gradient flows across 2 chunks |
-| 4 | Gradient flows across 4 chunks |
-| inf | = MKV-Mask (full BPTT) |
-
-**Purpose:** Find the minimum K needed. If K=2 matches K=inf, we get most of the benefit cheaply.
-
-### 6.2 Window Size Sweep (seed=42)
-| C | Blocks for 4096 tokens | State carry events |
-|---|---|---|
-| 512 | 8 | 7 |
-| 1024 | 4 | 3 |
-| 2048 | 2 | 1 |
-
-**Prediction:** MKV-Mask advantage grows as C shrinks (more chunks = more gradient flow opportunities).
-
----
-
-## 7. Compute Budget
-
-### Per-Run Estimates
-| Algorithm | GPUs | Time/step | Total (500 steps) |
-|-----------|------|-----------|-------------------|
-| Full Context | 4 | ~90s | ~12.5 hrs |
-| Delethink | 4 | ~60s | ~8.3 hrs |
-| MKV-Detached | 4 | ~60s | ~8.3 hrs |
-| MKV-Mask | 4 | ~75s | ~10.4 hrs |
-
-### Total
+### Total Budget
 | Component | GPU-hours |
-|-----------|----------|
-| 4 algorithms × 3 seeds × ~10 hrs | 480 |
+|-----------|:---:|
+| 4 methods × 3 seeds × ~10 hrs × 8 GPUs | 960 |
 | BPTT depth ablation (4 runs) | 40 |
 | Window size ablation (3 runs) | 30 |
 | Evaluation overhead | 55 |
-| **Total** | **~605 GPU-hours** |
+| **Total** | **~1100** |
 
-On 6 nodes × 4 A100s = 24 GPUs: ~40 hours wall clock.
+With 6 nodes available: ~40 hours wall clock (3 runs in parallel).
 
 ---
 
-## 8. Expected Outcomes
+## Metrics
+
+### Primary
+1. **rg-mix-env eval accuracy (%)** at steps 0, 50, 100, ..., 500. Mean ± std across 3 seeds.
+
+### Secondary
+2. Training reward curve (learning speed)
+3. Gradient variance (empirical, across GRPO groups for same prompts)
+4. Per-task accuracy breakdown (which tasks benefit most from state carry)
+5. GPU-hours to X% accuracy (compute efficiency)
+6. KL divergence from reference (reward hacking detection)
+7. Generation length distribution (length exploitation detection)
+
+---
+
+## Ablations
+
+### BPTT Depth Sweep (MKV architecture, seed=42)
+| K | Description |
+|:---:|---|
+| 1 | = MKV-Detached (no cross-chunk gradient) |
+| 2 | Gradient flows across 2 chunks |
+| 4 | Gradient flows across 4 chunks |
+| ∞ | = MKV-Full (full BPTT) |
+
+**Purpose**: Find minimum K needed. If K=2 ≈ K=∞, most benefit is cheap.
+
+### Window Size Sweep (seed=42, stride G=512 fixed)
+| Window | Compaction events | Chunks |
+|:---:|:---:|:---:|
+| 2048 | 28 | 29 |
+| 4096 | 24 | 25 |
+| 8192 | 16 | 17 |
+
+Formula: compaction_events = ceil((16384 - window_size) / stride)
+
+**Prediction**: MKV-Full advantage grows as window shrinks (more chunks = more gradient flow opportunities).
+
+---
+
+## Expected Outcomes
 
 ### Hypothesis
-MKV-Mask > MKV-Detached > Delethink
+MKV-Full > MKV-Detached > Markov Thinker
 
 ### Outcome Matrix
-| Outcome | Mask vs Detached | Detached vs Delethink | Interpretation |
+| Outcome | Full vs Detached | Detached vs Thinker | Interpretation |
 |---------|:---:|:---:|---|
 | **Confirms** | >3pp | >3pp | Cross-chunk gradients + KV state both help |
 | **Gradient only** | >3pp | ~0pp | Gradients help, but KV vs text doesn't matter without them |
-| **State only** | ~0pp | >3pp | KV state better, but BPTT doesn't add value for RL |
+| **State only** | ~0pp | >3pp | KV state better, but BPTT doesn't add value |
 | **Refutes** | ~0pp | ~0pp | Neither matters — REINFORCE suffices |
-| **Surprising** | <0pp (Mask loses) | N/A | Cross-chunk gradients hurt (variance too high?) |
-
-Thresholds: ~0pp = within 2pp (noise for N=1319, 3 seeds). >3pp = statistically significant.
+| **Surprising** | <0pp | N/A | Cross-chunk gradients hurt (variance?) |
 
 ---
 
-## 9. What Needs to Be Built
+## Sanity Checks Before Launch
 
-### Already Exists (from Phase 2)
-- Blockwise forward + full BPTT (`src/blockwise.py`, `src/blockwise_full_bptt.py`)
-- Attention masks with learnable bias (`src/attention.py`)
-- KV manager (`src/kv_manager.py`)
-- Inference engine (`src/inference/engine.py`)
-- GSM8K evaluation (`eval/gsm8k_generic.py`)
-- DDP + Muon/AdamW training (`src/train.py`)
-
-### Must Be Built
-| Component | Description | Effort |
-|-----------|-------------|--------|
-| GRPO rollout loop | Sample G completions, compute rewards/advantages | 2-3 days |
-| GRPO loss function | Advantage-weighted log-prob + KL + clipping | 1-2 days |
-| Blockwise GRPO integration | Wire GRPO into blockwise_train_step + full_bptt | 2-3 days |
-| Delethink implementation | Text state generation + chunked processing | 2-3 days |
-| MKV-Mask builder | build_mkv_mask() ~40 lines | 1 day |
-| Training orchestration | Multi-seed launch, checkpointing, eval scheduling | 1-2 days |
-| Analysis scripts | Gradient variance, learning curves, comparison plots | 1-2 days |
-
----
-
-## 10. Timeline
-
-### Week 1: Infrastructure
-- Day 1-2: GRPO core (advantages, loss)
-- Day 3-4: Blockwise GRPO integration (wire into existing blockwise code)
-- Day 5: Delethink + MKV-Mask implementations
-
-### Week 2: Validation + First Runs
-- Day 6: Full integration test (20 steps, all 4 algorithms)
-- Day 7: Launch seed=42 runs (all 4)
-- Day 8-9: Runs complete, first analysis
-- Day 10: Launch seeds 137, 999
-
-### Week 3: Ablations + Analysis
-- Day 11-12: BPTT depth + window size ablations
-- Day 13-14: Gradient variance analysis, cross-chunk breakdown
-- Day 15: Compile results, draft conclusions
-
----
-
-## 11. Sanity Checks Before Launch
-
-1. SFT checkpoint produces >20% GSM8K accuracy (verify baseline)
-2. GRPO gradient is non-zero on compaction params (for MKV conditions)
-3. MKV-Mask vs MKV-Detached gradients DIFFER (BPTT is actually flowing)
-4. Peak GPU memory < 70GB for all algorithms
-5. Reward function correctly extracts \boxed{} answers (test 20 known problems)
+1. Base model produces >15% accuracy on rg-mix eval (verify baseline)
+2. GRPO loss is non-zero for all 4 methods
+3. MKV-Full vs MKV-Detached gradients DIFFER (G_distal is flowing)
+4. Peak GPU memory < 70GB for all methods
+5. Reward function correctly extracts answers (test on 20 known problems)
 6. Reproducibility: same seed → identical loss trajectory across 2 runs
 
----
-
-## 12. Risk Mitigation
+## Risk Mitigation
 
 | Risk | Mitigation |
 |------|-----------|
-| RL instability | Conservative lr=1e-6, KL penalty, entropy bonus, monitor divergence |
-| Full Context OOM | Reduce group size to 4 or increase gradient accumulation |
-| Delethink summary quality | Structured format, ablate summary budget (G=128, 256, 512) |
-| GSM8K too easy | Switch to MATH-500 if all converge >80% quickly |
-| MKV-Mask memory | Block + per-layer checkpointing already implemented |
+| RL instability | Conservative lr=1e-6, monitor divergence |
+| Full Context OOM at 16k | Reduce batch, increase grad accum |
+| Markov Thinker answer split across windows | Rubric scores full concatenated text |
+| MKV-Full memory | FlexAttention (no S×S mask) + AC |
+| rg-mix too easy/hard | Adjust task mix or switch tasks |

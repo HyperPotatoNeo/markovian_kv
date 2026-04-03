@@ -1,0 +1,19 @@
+# Reasoning Gym Mix Evaluation Config
+# Run with: eval @ experiments/rg_mix/eval.toml --client.base-url http://localhost:8000/v1
+
+num_examples = 2048
+rollouts_per_example = 1
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[sampling]
+max_tokens = 8192
+temperature = 1.0
+
+[[env]]
+id = "rg-mix-env"
+args = { num_train_examples = 10000, num_eval_examples = 2048, seed = 43 }
+
+[save]
+env_hub = true

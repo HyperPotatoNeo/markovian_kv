@@ -1,0 +1,48 @@
+# Reasoning Gym Mix RL Training Config
+# Run with: rl @ experiments/rg_mix/rl.toml
+
+max_steps = 400
+seq_len = 16384
+output_dir = "outputs/rg_mix"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 100
+
+[wandb]
+project = "rg-mix-rl"
+name = "qwen3-4b-rg-mix"
+
+[trainer.model]
+impl = "liger_kernel"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.model.lora]
+rank = 16
+alpha = 64
+
+[trainer.ckpt.weights]
+save_adapter_separately = true
+
+[trainer.optim]
+lr = 1e-5
+weight_decay = 0.0
+betas1 = 0.85
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 512
+rollouts_per_example = 16
+
+[orchestrator.sampling]
+max_tokens = 8192
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "rg-mix-env"
+args = { num_train_examples = 10000, num_eval_examples = 2048, seed = 42 }
