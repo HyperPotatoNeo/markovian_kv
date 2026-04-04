@@ -212,3 +212,6 @@ slurm-*.out
 slurm-*.err
 *.log
 experiments/mkv_rl/resolved_config.toml
+
+# Claude Code worktrees
+.claude/

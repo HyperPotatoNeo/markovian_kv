@@ -54,7 +54,7 @@ echo "==========================================="
 # ==========================================================================
 # Step 2: Generate resolved config
 # ==========================================================================
-sed "s/__INFERENCE_NODE__/$NODE0/g" "$TOML_TEMPLATE" > "$TOML_RESOLVED"
+sed -e "s/__INFERENCE_NODE__/$NODE0/g" -e "s/__TRAINER_NODE__/$NODE1/g" "$TOML_TEMPLATE" > "$TOML_RESOLVED"
 echo "Resolved config: $TOML_RESOLVED"
 
 # ==========================================================================
