@@ -17,15 +17,23 @@ export WANDB_API_KEY=595199cad0de28f309ce22cb212dcbeeb21b06d8
 # Include env directories so load_environment() can find them:
 #   rg_mix/               -> rg_mix_env (rg-mix-env)
 #   mkv_rl/markov_thinker -> sliding_window_env (sliding-window-env)
-export PYTHONPATH=/pscratch/sd/s/siddart2/mkv-rl/src:/pscratch/sd/s/siddart2/mkv-rl/experiments/rg_mix:/pscratch/sd/s/siddart2/mkv-rl/experiments/mkv_rl/markov_thinker:${PYTHONPATH:-}
+#   mkv_rl/mkv_detached   -> mkv_env (mkv-env)
+export PYTHONPATH=/pscratch/sd/s/siddart2/mkv-rl/src:/pscratch/sd/s/siddart2/mkv-rl/experiments/rg_mix:/pscratch/sd/s/siddart2/mkv-rl/experiments/mkv_rl/markov_thinker:/pscratch/sd/s/siddart2/mkv-rl/experiments/mkv_rl/mkv_detached:${PYTHONPATH:-}
 
 echo "=== Starting MKV-RL Node 1: inference (GPUs 0,1) + trainer (GPUs 2,3) ==="
 echo "Host: $(hostname)"
 echo "Config: $TOML_PATH"
 
+# Select inference config: use MKV variant if RL config uses mkv-env
+INF_TOML="$EXP_DIR/inference_dp2.toml"
+if grep -q 'mkv-env\|enable_mkv' "$TOML_PATH" 2>/dev/null; then
+    INF_TOML="$EXP_DIR/inference_mkv_dp2.toml"
+    echo "Detected MKV config, using $INF_TOML"
+fi
+
 # Launch local inference on GPUs 0,1 in background
 echo "Starting local inference server (DP=2, GPUs 0,1)..."
-CUDA_VISIBLE_DEVICES=0,1 uv run inference @ "$EXP_DIR/inference_dp2.toml" > "$EXP_DIR/inference_node1.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=0,1 uv run inference @ "$INF_TOML" > "$EXP_DIR/inference_node1.log" 2>&1 &
 PID_LOCAL_INF=$!
 
 # Wait for local inference to be ready

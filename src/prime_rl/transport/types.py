@@ -18,6 +18,10 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     sft_weight: float | None = None  # Per-sample SFT weight for forward KL distillation
     prompt_text: str | None = None  # Original prompt text for context distillation
 
+    # MKV/Compaction training: cumulative completion token counts at end of each segment
+    # e.g. [2048, 4096, 6144] means segment 0 had 2048 tokens, segment 1 had 2048 more, etc.
+    segment_boundaries: list[int] | None = None
+
 
 class TrainingBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     """A batch of training examples with metadata for transport."""
@@ -41,3 +45,6 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     kl_gates: list[float] | None = None  # Per-token KL gates for kl_only_incorrect
     sft_weights: list[float] | None = None  # Per-token SFT weights for forward KL distillation
     lora_num_tokens: list[int] | None = None
+
+    # MKV/Compaction training: cumulative completion token counts at end of each segment
+    segment_boundaries: list[int] | None = None

@@ -1,0 +1,47 @@
+# MKV-RL Method 3: MKV-Detached — SHORT TEST (4 steps)
+# Validates Phase 3 inference pipeline: WindowGenerateWorker + KV eviction + MkvEnv
+
+max_steps = 4
+seq_len = 16384
+output_dir = "outputs/mkv_rl_mkv_detached_test"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 100
+
+[wandb]
+project = "mkv-rl"
+name = "mkv-detached-test"
+
+[trainer]
+mkv_stride = 512
+
+[trainer.model]
+impl = "hf"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.optim]
+lr = 2e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 32
+rollouts_per_example = 4
+
+[orchestrator.client]
+base_url = ["http://__INFERENCE_NODE__:8000/v1", "http://__TRAINER_NODE__:8000/v1"]
+
+[orchestrator.sampling]
+max_tokens = 16384
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "mkv-env"
+args = { window_size = 4096, stride = 512, max_total_tokens = 16384, num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }

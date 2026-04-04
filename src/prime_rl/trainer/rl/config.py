@@ -214,6 +214,14 @@ class RLTrainerConfig(BaseSettings):
         Field(description="Prometheus metrics server config. If set, exposes /metrics endpoint for scraping."),
     ] = None
 
+    mkv_stride: Annotated[
+        int | None,
+        Field(
+            description="MKV-Detached: number of assistant KV entries to drop per eviction. "
+            "Set to match the inference window stride. None disables segmented forward.",
+        ),
+    ] = None
+
     max_concurrent_runs: Annotated[
         int,
         Field(

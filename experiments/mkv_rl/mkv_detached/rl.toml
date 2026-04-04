@@ -1,0 +1,54 @@
+# MKV-RL Method 3: MKV-Detached
+# Qwen3-4B-Instruct on rg-mix-env via /window_generate endpoint.
+# KV eviction during inference (window=4096, stride=512), segmented forward in training.
+#
+# 2-node setup:
+#   Node 0: vLLM inference with WindowGenerateWorker (DP=4, 4 GPUs)
+#   Node 1: vLLM inference with WindowGenerateWorker (DP=2, GPUs 0-1) + FSDP trainer (GPUs 2-3)
+
+max_steps = 600
+seq_len = 16384
+output_dir = "outputs/mkv_rl_mkv_detached"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 50
+
+[wandb]
+project = "mkv-rl"
+name = "mkv-detached-seed42"
+
+# MKV-Detached: drop oldest 512 assistant KV entries between segments
+[trainer]
+mkv_stride = 512
+
+# Full FT — no LoRA
+[trainer.model]
+impl = "hf"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.optim]
+lr = 2e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 256
+rollouts_per_example = 4
+
+[orchestrator.client]
+base_url = ["http://__INFERENCE_NODE__:8000/v1", "http://__TRAINER_NODE__:8000/v1"]
+
+[orchestrator.sampling]
+max_tokens = 16384
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "mkv-env"
+args = { window_size = 4096, stride = 512, max_total_tokens = 16384, num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }

@@ -162,6 +162,14 @@ class InferenceConfig(BaseSettings):
         ),
     ] = None
 
+    enable_mkv: Annotated[
+        bool,
+        Field(
+            description="Whether to enable MKV-Detached inference with KV eviction. "
+            "Uses WindowGenerateWorker and registers /window_generate endpoint.",
+        ),
+    ] = False
+
     gpu_memory_utilization: Annotated[
         float,
         Field(

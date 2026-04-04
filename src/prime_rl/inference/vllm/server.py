@@ -58,6 +58,7 @@ logger = init_logger("vllm.entrypoints.openai.api_server")
 WORKER_EXTENSION_CLS = {
     "nccl": "prime_rl.inference.vllm.worker.nccl.NCCLWeightUpdateWorker",
     "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
+    "filesystem_mkv": "prime_rl.inference.mkv.worker.WindowGenerateWorker",
 }
 
 
@@ -203,10 +204,30 @@ def custom_run_api_server_worker_proc(listen_address, sock, args, client_config=
 import vllm.entrypoints.openai.api_server
 import vllm.entrypoints.cli.serve
 
+from vllm.entrypoints.openai.api_server import build_app as _original_build_app
+
+
+def custom_build_app(args: Namespace):
+    """Wrap build_app to include our custom routers (MKV window_generate).
+
+    Note: our custom routes on `router` (update_weights, chat/completions/tokens, etc.)
+    are already registered by vLLM's build_app since we defined them directly on
+    vllm's router object. We only need to add the MKV routes which live on a separate router.
+    """
+    app = _original_build_app(args)
+
+    # Include MKV routes for /window_generate endpoint
+    from prime_rl.inference.mkv.routes import router as mkv_router
+    app.include_router(mkv_router)
+
+    return app
+
+
 # Also monkey patch run_api_server_worker_proc for multi-api-server mode
 # This is needed because worker processes spawned by run_multi_api_server
 # re-import modules and would otherwise use the original run_server_worker
 vllm.entrypoints.openai.api_server.init_app_state = custom_init_app_state
+vllm.entrypoints.openai.api_server.build_app = custom_build_app
 vllm.entrypoints.cli.serve.run_api_server_worker_proc = custom_run_api_server_worker_proc
 
 
@@ -223,8 +244,13 @@ def server(config: InferenceConfig, vllm_args: list[str]):
     assert args is not None
     validate_parsed_serve_args(args)
 
-    # Set the worker extension class based on the broadcast backend
-    args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
+    # Set the worker extension class based on the broadcast backend.
+    # enable_mkv selects the WindowGenerateWorker for MKV-Detached/Full methods.
+    if config.enable_mkv and config.weight_broadcast.type == "filesystem":
+        args.worker_extension_cls = WORKER_EXTENSION_CLS["filesystem_mkv"]
+        logger.info("Using MKV WindowGenerateWorker for KV-eviction inference")
+    else:
+        args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
 
     if args.headless or args.api_server_count < 1:
         run_headless(args)

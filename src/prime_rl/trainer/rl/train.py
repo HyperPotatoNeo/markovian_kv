@@ -19,6 +19,7 @@ from prime_rl.trainer.optim import setup_optimizer, setup_multi_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler, setup_multi_scheduler
 from prime_rl.trainer.rl.config import RLTrainerConfig
 from prime_rl.trainer.rl.data import DataLoader, FakeDataLoader
+from prime_rl.trainer.rl.window_forward import segmented_forward_detached
 from prime_rl.utils.cp import (
     setup_cp_params,
     shard_for_cp,
@@ -339,16 +340,69 @@ def train(config: RLTrainerConfig):
             if cp_enabled:
                 temperatures = shard_for_cp(temperatures, cp_rank=cp_rank, cp_world_size=cp_size)
 
+            # Check for MKV/Compaction segment boundaries
+            seg_boundaries = micro_batch.get("segment_boundaries")
+
+            # Sync segment count across FSDP ranks when MKV is enabled.
+            # segmented_forward_detached calls model.forward() once per segment,
+            # triggering FSDP all-gather each time. Different samples have different
+            # segment counts, so ranks must pad with dummy forward passes to avoid
+            # NCCL deadlock.
+            max_forwards = 1
+            if config.mkv_stride is not None:
+                n_forwards = len(seg_boundaries) if seg_boundaries is not None else 1
+                max_forwards_t = torch.tensor([n_forwards], device="cuda", dtype=torch.int32)
+                dist.all_reduce(max_forwards_t, op=dist.ReduceOp.MAX)
+                max_forwards = max_forwards_t.item()
+
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading):
-                out = forward(model, input_ids, forward_position_ids, labels=labels, temperature=temperatures)
+                if seg_boundaries is not None and config.mkv_stride is not None:
+                    # Segmented forward with KV prefix drop + detach
+                    prompt_len = input_ids.shape[1] - seg_boundaries[-1]
+                    out = segmented_forward_detached(
+                        model,
+                        input_ids,
+                        forward_position_ids,
+                        segment_boundaries=seg_boundaries,
+                        prompt_len=prompt_len,
+                        stride=config.mkv_stride,
+                        temperature=temperatures,
+                        max_forward_passes=max_forwards,
+                    )
+                else:
+                    out = forward(
+                        model, input_ids, forward_position_ids, labels=labels, temperature=temperatures,
+                    )
+                    # If other ranks are doing segmented forward (max_forwards > 1),
+                    # this rank must pad with dummy forwards to match FSDP all-gather count.
+                    if max_forwards > 1:
+                        dummy_sum = torch.tensor(0.0, device="cuda")
+                        for _ in range(max_forwards - 1):
+                            d_out = model(
+                                input_ids=input_ids[:, :1],
+                                position_ids=forward_position_ids[:, :1],
+                            )
+                            d_logits = d_out["logits"] if isinstance(d_out, dict) else d_out.logits
+                            if isinstance(d_logits, dict):
+                                d_logits = d_logits["logits"]
+                            dummy_sum = dummy_sum + d_logits.float().mean()
+                        logits_key = "logits" if "logits" in out else None
+                        if logits_key is not None:
+                            out["logits"] = out["logits"] + (dummy_sum * 0).to(out["logits"].dtype)
+                        elif "logprobs" in out:
+                            out["logprobs"] = out["logprobs"] + (dummy_sum * 0).to(out["logprobs"].dtype)
 
             if out.get("logprobs") is None:
                 # VanillaOutputLinear was used - need to compute logprobs externally with per-token temps
                 assert out.get("logits") is not None, "Logits must be provided to compute logprobs"
                 logits = out["logits"]
                 # Per-token temperature scaling: temperatures is [batch, seq], logits is [batch, seq, vocab]
-                scaled_logits = logits / temperatures.unsqueeze(-1)
+                # For segmented forward, logits are already temperature-scaled — skip double scaling
+                if seg_boundaries is not None and config.mkv_stride is not None:
+                    scaled_logits = logits
+                else:
+                    scaled_logits = logits / temperatures.unsqueeze(-1)
                 out["logprobs"] = selective_log_softmax(scaled_logits, labels)
                 out["entropy"] = compute_entropy(scaled_logits)
             # else: FusedOutputLinear was used - logprobs already computed with per-token temperatures
@@ -386,7 +440,11 @@ def train(config: RLTrainerConfig):
                 loss_scale=loss_scale,
             )
 
-            # Backward pass
+            # Backward pass — empty_cache() first to defragment CUDA memory.
+            # Without this, checkpoint resume causes OOM during backward
+            # due to memory fragmentation from segmented_forward.
+            if seg_boundaries is not None:
+                torch.cuda.empty_cache()
             with maybe_record_function("backward"):
                 loss.backward()
 

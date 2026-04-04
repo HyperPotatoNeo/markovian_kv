@@ -33,18 +33,30 @@ Populated repo with accurate docs (methods.md, experiment_plan.md, implementatio
    - Step 0: reward 0.5207, 1503.2 tok/s, 256 rollouts → 2810 examples (~11 windows/rollout)
    - Token endpoint confirmed: ~16:1 ratio of /tokens to /chat calls
 
-## Phase 3: MKV-Detached Inference ← NEXT
-11. Copy helpers from compaction-rl (_run_prefill, _sample_token, _extract_kv, _DecodeContext)
-12. Implement `WindowGenerateWorker` (~200 lines) with KV eviction
-13. Implement `/window_generate` route + auto-batching (~120 lines)
-14. Implement `MkvEnv` (~120 lines)
-15. Test KV eviction correctness
+## Phase 3: MKV-Detached Inference ✓
+11. ✓ Copied helpers from compaction-rl (_run_prefill, _sample_token, _extract_kv, _DecodeContext)
+12. ✓ Implemented `WindowGenerateWorker` (552 lines) in `src/prime_rl/inference/mkv/worker.py`
+    - Per-sequence generation with KV eviction at window_size boundary
+    - `_evict_kv`: extract KV from paged blocks, drop oldest stride assistant tokens, scatter back
+    - Position tracking: position_offset accumulates for correct RoPE after eviction
+    - Edge cases: prompt >= window, stride > asst_len, first-token EOS, post-eviction EOS
+13. ✓ Implemented `/window_generate` route + auto-batching (126 lines) in `src/prime_rl/inference/mkv/routes.py`
+    - `_RequestBatcher`: deadline-based accumulation, collective_rpc dispatch
+14. ✓ Implemented `MkvEnv` (199 lines) in `experiments/mkv_rl/mkv_detached/mkv_env.py`
+    - Subclasses SingleTurnEnv, wraps RGMixEnv, calls /window_generate via httpx
+    - Stores segment_boundaries in trajectory step extras
+15. ✓ Added segment_boundaries to data flow (types.py, trajectories.py, batch.py)
+    - Prevent packing of segmented samples
+    - Deduplicate boundaries after truncation
+    - Registered WindowGenerateWorker in server.py (enable_mkv=true)
+16. ✓ Created inference_mkv.toml, inference_mkv_dp2.toml, mkv_detached/rl.toml
+17. ✓ Launch scripts auto-detect MKV config (launch.sh, node1_inference.sh, node2_rl.sh)
 
-## Phase 4: MKV-Detached Training
-16. Implement `segmented_forward_detached()` (~200 lines)
-17. Add config, train.py dispatch
-18. Test logprob correctness
-19. Validate 5-step run, launch seed=42
+## Phase 4: MKV-Detached Training ← NEXT
+18. Implement `segmented_forward_detached()` (~200 lines)
+19. Add config, train.py dispatch
+20. Test logprob correctness
+21. Validate 5-step run, launch seed=42
 
 ## Phase 5: MKV-Full Training
 20. Implement `FlexAttentionMKV` + thread-local mask (~80 lines)
@@ -62,15 +74,23 @@ Populated repo with accurate docs (methods.md, experiment_plan.md, implementatio
 ## File Layout
 ```
 experiments/mkv_rl/
-  inference.toml              # Shared: DP=4, max_model_len=32768
-  inference_dp2.toml          # Shared: DP=2 for co-located inference on trainer node
-  launch.sh                   # Shared: 2-node sbatch launcher
-  node1_inference.sh          # Shared: inference node script (DP=4)
-  node2_rl.sh                 # Shared: co-located inference (DP=2) + trainer script
+  inference.toml              # M1/M2: DP=4, standard FileSystemWeightUpdateWorker
+  inference_dp2.toml          # M1/M2: DP=2 for co-located inference on trainer node
+  inference_mkv.toml          # M3/M4: DP=4, WindowGenerateWorker (enable_mkv=true)
+  inference_mkv_dp2.toml      # M3/M4: DP=2, WindowGenerateWorker (co-located)
+  launch.sh                   # Shared: 2-node sbatch launcher (auto-detects MKV)
+  node1_inference.sh          # Shared: inference node script (accepts toml arg)
+  node2_rl.sh                 # Shared: co-located inference + trainer (auto-detects MKV)
   full_context/rl.toml        # M1 config
   markov_thinker/
     sliding_window_env.py     # M2: SlidingWindowEnv (token-space windows)
     rl.toml                   # M2 config (seq_len=4096, branching)
-  mkv_detached/               # M3 config (Phase 3)
+  mkv_detached/
+    mkv_env.py                # M3/M4: MkvEnv (routes to /window_generate)
+    rl.toml                   # M3 config (seq_len=16384, interleaved)
   mkv_full/                   # M4 config (Phase 5)
+src/prime_rl/inference/mkv/
+  __init__.py
+  worker.py                   # WindowGenerateWorker (KV eviction, 552 lines)
+  routes.py                   # /window_generate endpoint + auto-batching (126 lines)
 ```

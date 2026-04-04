@@ -41,6 +41,24 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
             kl_gates = kl_gates[:seq_len]
         if sft_weights is not None:
             sft_weights = sft_weights[:seq_len]
+        # Truncate segment_boundaries to fit within truncated completion length
+        if training_example.segment_boundaries is not None:
+            max_completion = seq_len - len(training_example.prompt_ids)
+            training_example = copy.copy(training_example)
+            clamped = [min(b, max_completion) for b in training_example.segment_boundaries]
+            # Deduplicate: clamping can create consecutive equal boundaries (empty segments)
+            deduped = []
+            for b in clamped:
+                if not deduped or b != deduped[-1]:
+                    deduped.append(b)
+            training_example.segment_boundaries = deduped
+
+    # A single segment boundary means no eviction occurred -- the entire
+    # completion is one segment.  Normalize to None so the sample can be
+    # packed and goes through the standard (non-segmented) forward pass.
+    seg_bounds = training_example.segment_boundaries
+    if seg_bounds is not None and len(seg_bounds) <= 1:
+        seg_bounds = None
 
     assert (
         len(input_ids)
@@ -68,6 +86,7 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         kl_gates=kl_gates,
         sft_weights=sft_weights,
         temperatures=temperatures,
+        segment_boundaries=seg_bounds,
     )
 
 
@@ -78,6 +97,9 @@ def packed_samples_into_micro_bs(
     Pack samples into micro_batch efficiently.
     We follow the First Fit Decreasing algorithm to pack the samples into bins and minimize potential padding while never truncating.
     With per-token temperatures, samples can be packed together regardless of their temperature values.
+
+    NOTE: Segmented samples (with segment_boundaries) are NOT packed together as they
+    require segmented forward passes that process one sample at a time.
     """
     # Sort by (lora_idx, -length) for packing efficiency
     samples.sort(key=lambda x: (x[0], -len(x[1].input_ids)))
@@ -86,8 +108,18 @@ def packed_samples_into_micro_bs(
     micro_batches: list[MicroBatch] = []
 
     for idx, sample in samples:
-        # Try to find a bin that can fit this sequence
+        # Segmented samples cannot be packed (segmented forward requires single sample)
+        if sample.segment_boundaries is not None:
+            sample.lora_num_tokens = [0] * num_loras
+            sample.lora_num_tokens[idx] = len(sample.input_ids)
+            micro_batches.append(sample)
+            continue
+
+        # Try to find a bin that can fit this sequence (only pack non-segmented samples)
         for bin_content in micro_batches:
+            # Don't pack into segmented micro batches
+            if bin_content.segment_boundaries is not None:
+                continue
             if len(bin_content.input_ids) + len(sample.input_ids) <= max_seq_len:
                 bin_content.input_ids.extend(sample.input_ids)
                 bin_content.loss_mask.extend(sample.loss_mask)

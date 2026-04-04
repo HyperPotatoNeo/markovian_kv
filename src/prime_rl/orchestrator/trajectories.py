@@ -57,6 +57,10 @@ def interleave_rollout(state: vf.State) -> list[TrainingSample] | None:
     else:
         completion_mask = [bool(i) for i in first_step["tokens"]["completion_mask"]]
     completion_ids = deepcopy(first_step["tokens"]["completion_ids"])
+    # Extract segment_boundaries from extras (set by MkvEnv / CompactionEnv)
+    first_extras = first_step.get("extras", {})
+    segment_boundaries = first_extras.get("segment_boundaries")
+
     interleaved_rollout = TrainingSample(
         prompt_ids=deepcopy(first_step["tokens"]["prompt_ids"]),
         prompt_mask=[bool(i) for i in first_step["tokens"]["prompt_mask"]],
@@ -67,6 +71,7 @@ def interleave_rollout(state: vf.State) -> list[TrainingSample] | None:
         teacher_logprobs=None,  # Populated at the end after full sequence length is known if teacher model is configured
         advantage=None,
         prompt_text=_extract_prompt_text(first_step.get("prompt")),  # For context distillation
+        segment_boundaries=deepcopy(segment_boundaries) if segment_boundaries else None,
     )
 
     # Interleave all other trajectory steps into completion

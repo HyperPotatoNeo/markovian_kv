@@ -74,8 +74,15 @@ echo "Containers ready."
 # ==========================================================================
 # Step 4: Launch inference on Node 0
 # ==========================================================================
+# Select MKV inference config if the RL config uses mkv-env
+INF_TOML="$EXP_DIR/inference.toml"
+if grep -q 'mkv-env\|enable_mkv' "$TOML_TEMPLATE" 2>/dev/null; then
+    INF_TOML="$EXP_DIR/inference_mkv.toml"
+    echo "Detected MKV config, using $INF_TOML for inference"
+fi
+
 echo "=== Launching inference on $NODE0 ==="
-ssh "$NODE0" "export HOME=$SCRATCH && export PODMANHPC_PODMAN_BIN=/global/common/shared/das/podman-4.7.0/bin/podman && podman-hpc exec $CONTAINER_INF bash $EXP_DIR/node1_inference.sh" > "$EXP_DIR/inference.log" 2>&1 &
+ssh "$NODE0" "export HOME=$SCRATCH && export PODMANHPC_PODMAN_BIN=/global/common/shared/das/podman-4.7.0/bin/podman && podman-hpc exec $CONTAINER_INF bash $EXP_DIR/node1_inference.sh $INF_TOML" > "$EXP_DIR/inference_${SLURM_JOB_ID}.log" 2>&1 &
 PID_INF=$!
 
 # ==========================================================================
@@ -86,7 +93,7 @@ MAX_WAIT=300
 WAITED=0
 while [ $WAITED -lt $MAX_WAIT ]; do
     if ! kill -0 $PID_INF 2>/dev/null; then
-        echo "ERROR: Inference died. Check: tail -50 $EXP_DIR/inference.log"
+        echo "ERROR: Inference died. Check: tail -50 $EXP_DIR/inference_${SLURM_JOB_ID}.log"
         exit 1
     fi
     if ssh "$NODE0" "export HOME=$SCRATCH && export PODMANHPC_PODMAN_BIN=/global/common/shared/das/podman-4.7.0/bin/podman && podman-hpc exec $CONTAINER_INF curl -s http://localhost:8000/v1/models" 2>/dev/null | grep -q "Qwen"; then
