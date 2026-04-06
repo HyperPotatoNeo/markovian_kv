@@ -1,0 +1,55 @@
+# MKV-RL Method 1: Full Context Baseline
+# Qwen3-4B-Instruct on rg-mix-env, standard causal attention over 16k tokens.
+#
+# 2-node setup (1-1 split):
+#   Node 0: vLLM inference (DP=4, 4 GPUs)
+#   Node 1: FSDP trainer (4 GPUs)
+
+max_steps = 600
+seq_len = 16384
+output_dir = "outputs/mkv_rl_full_context_klt0p01_v5"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 50
+resume_step = -1
+
+[wandb]
+project = "mkv-rl"
+name = "full-context-seed42-klt0p01-v5"
+
+# Full FT — no LoRA
+[trainer.model]
+impl = "hf"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.loss]
+kl_tau = 0.01
+
+[trainer.optim]
+lr = 1e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 256
+rollouts_per_example = 8
+oversampling_factor = 1.0
+workers_per_env = 8
+
+[orchestrator.client]
+base_url = ["http://nid008524:8000/v1"]
+
+[orchestrator.sampling]
+max_tokens = 8192
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "rg-mix-env"
+args = { num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }

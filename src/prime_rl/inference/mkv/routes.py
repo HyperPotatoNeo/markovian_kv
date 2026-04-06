@@ -16,8 +16,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-MAX_BATCH_SIZE = 16
-MAX_WAIT_SECONDS = 1.0
+MAX_BATCH_SIZE = 32
+MAX_WAIT_SECONDS = 2.0
 
 
 class WindowGenerateRequest(BaseModel):
@@ -80,7 +80,7 @@ class _RequestBatcher:
         self, app, batch: list[tuple[WindowGenerateRequest, asyncio.Future]]
     ) -> list[dict]:
         engine = app.state.engine_client
-        tokenizer = await engine.get_tokenizer()
+        tokenizer = engine.get_tokenizer()
         eos_token_id = tokenizer.eos_token_id
 
         first_body = batch[0][0]

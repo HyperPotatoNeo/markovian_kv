@@ -19,6 +19,7 @@ from prime_rl.trainer.optim import setup_optimizer, setup_multi_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler, setup_multi_scheduler
 from prime_rl.trainer.rl.config import RLTrainerConfig
 from prime_rl.trainer.rl.data import DataLoader, FakeDataLoader
+from prime_rl.trainer.rl.mkv_mask import build_mkv_dense_mask
 from prime_rl.trainer.rl.window_forward import segmented_forward_detached
 from prime_rl.utils.cp import (
     setup_cp_params,
@@ -343,21 +344,57 @@ def train(config: RLTrainerConfig):
             # Check for MKV/Compaction segment boundaries
             seg_boundaries = micro_batch.get("segment_boundaries")
 
-            # Sync segment count across FSDP ranks when MKV is enabled.
-            # segmented_forward_detached calls model.forward() once per segment,
-            # triggering FSDP all-gather each time. Different samples have different
-            # segment counts, so ranks must pad with dummy forward passes to avoid
-            # NCCL deadlock.
+            # Select MKV method. M4 (single-pass FlexAttention) takes priority
+            # over M3 (segmented forward) when mkv_window_total is set.
+            has_segments = seg_boundaries is not None and len(seg_boundaries) > 0
+            use_m4 = (
+                config.mkv_window_total is not None
+                and config.mkv_stride is not None
+                and has_segments
+            )
+            use_m3 = (
+                not use_m4
+                and has_segments
+                and config.mkv_stride is not None
+            )
+
+            # Sync segment count across FSDP ranks (M3 only). M3 calls
+            # model.forward() once per segment, triggering FSDP all-gather each
+            # time. Different samples have different segment counts, so ranks
+            # must pad with dummy forwards to avoid NCCL deadlock. M4 always
+            # does a single forward per micro-batch, so no sync is needed.
             max_forwards = 1
-            if config.mkv_stride is not None:
+            if use_m3:
                 n_forwards = len(seg_boundaries) if seg_boundaries is not None else 1
                 max_forwards_t = torch.tensor([n_forwards], device="cuda", dtype=torch.int32)
                 dist.all_reduce(max_forwards_t, op=dist.ReduceOp.MAX)
                 max_forwards = max_forwards_t.item()
 
+            # For M4, build the block sliding window mask once per micro-batch
+            # and pass it as a 4D attention_mask to HF's Qwen3 (routed to sdpa).
+            m4_attention_mask = None
+            if use_m4:
+                seq_len_m4 = input_ids.shape[1]
+                prompt_len_m4 = seq_len_m4 - seg_boundaries[-1]
+                assert prompt_len_m4 > 0, (
+                    f"M4: invalid prompt_len={prompt_len_m4} from "
+                    f"seq_len={seq_len_m4}, seg_boundaries[-1]={seg_boundaries[-1]}"
+                )
+                assert config.mkv_window_total > prompt_len_m4, (
+                    f"M4: mkv_window_total={config.mkv_window_total} must exceed "
+                    f"prompt_len={prompt_len_m4}"
+                )
+                m4_attention_mask = build_mkv_dense_mask(
+                    seq_len=seq_len_m4,
+                    prompt_len=prompt_len_m4,
+                    window_asst=config.mkv_window_total - prompt_len_m4,
+                    stride=config.mkv_stride,
+                    device=input_ids.device,
+                )
+
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading):
-                if seg_boundaries is not None and config.mkv_stride is not None:
+                if use_m3:
                     # Segmented forward with KV prefix drop + detach
                     prompt_len = input_ids.shape[1] - seg_boundaries[-1]
                     out = segmented_forward_detached(
@@ -373,6 +410,7 @@ def train(config: RLTrainerConfig):
                 else:
                     out = forward(
                         model, input_ids, forward_position_ids, labels=labels, temperature=temperatures,
+                        attention_mask=m4_attention_mask,
                     )
                     # If other ranks are doing segmented forward (max_forwards > 1),
                     # this rank must pad with dummy forwards to match FSDP all-gather count.
@@ -398,8 +436,9 @@ def train(config: RLTrainerConfig):
                 assert out.get("logits") is not None, "Logits must be provided to compute logprobs"
                 logits = out["logits"]
                 # Per-token temperature scaling: temperatures is [batch, seq], logits is [batch, seq, vocab]
-                # For segmented forward, logits are already temperature-scaled — skip double scaling
-                if seg_boundaries is not None and config.mkv_stride is not None:
+                # M3 (segmented_forward_detached) returns pre-scaled logits — skip double scaling.
+                # M4 returns unscaled logits (standard forward path).
+                if use_m3:
                     scaled_logits = logits
                 else:
                     scaled_logits = logits / temperatures.unsqueeze(-1)
@@ -442,8 +481,8 @@ def train(config: RLTrainerConfig):
 
             # Backward pass — empty_cache() first to defragment CUDA memory.
             # Without this, checkpoint resume causes OOM during backward
-            # due to memory fragmentation from segmented_forward.
-            if seg_boundaries is not None:
+            # due to memory fragmentation from segmented_forward (M3).
+            if use_m3:
                 torch.cuda.empty_cache()
             with maybe_record_function("backward"):
                 loss.backward()

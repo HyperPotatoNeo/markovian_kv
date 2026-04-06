@@ -561,8 +561,19 @@ def forward(
     position_ids: Int[Tensor, "batch seq"],
     labels: Int[Tensor, "batch seq"] | None = None,
     temperature: Tensor | None = None,
+    attention_mask: Tensor | None = None,
 ) -> PrimeLmOutput:
-    out = model(input_ids=input_ids, position_ids=position_ids, labels=labels, temperature=temperature)
+    extra: dict = {}
+    if attention_mask is not None:
+        # Routed through _patch_model_forward's **kwargs -> HF backbone.
+        extra["attention_mask"] = attention_mask
+    out = model(
+        input_ids=input_ids,
+        position_ids=position_ids,
+        labels=labels,
+        temperature=temperature,
+        **extra,
+    )
 
     # PrimeLmOutput is a TypedDict (dict at runtime), HF outputs are dataclass-like objects
     if isinstance(out, dict):

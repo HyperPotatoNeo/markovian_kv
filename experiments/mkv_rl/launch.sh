@@ -24,7 +24,9 @@ CONTAINER_TRAIN="skyrl-mkv-train"
 
 # Config: first arg or default
 TOML_TEMPLATE="${1:-$EXP_DIR/full_context/rl.toml}"
-TOML_RESOLVED="$EXP_DIR/resolved_config.toml"
+# Derive a unique resolved config name from the template to avoid races
+TOML_BASENAME=$(basename "$(dirname "$TOML_TEMPLATE")")_$(basename "$TOML_TEMPLATE" .toml)
+TOML_RESOLVED="$EXP_DIR/resolved_${TOML_BASENAME}.toml"
 
 # ==========================================================================
 # Step 1: Validate SLURM allocation

@@ -15,7 +15,6 @@ import traceback
 from typing import Optional
 
 from openai import AsyncOpenAI
-from openai.types.chat.chat_completion import ChatCompletion
 
 import verifiers as vf
 from verifiers.types import (
@@ -90,6 +89,7 @@ class MkvEnv(vf.Environment):
         self.window_size = window_size
         self.stride = stride
         self.max_total_tokens = max_total_tokens
+        self._tokenizer = None  # lazy-loaded for local tokenization
 
         inner = RGMixEnv(
             num_train_examples=num_train_examples,
@@ -105,6 +105,17 @@ class MkvEnv(vf.Environment):
             rubric=inner.rubric,
             message_type="chat",
         )
+
+    def _get_tokenizer(self, model: str):
+        """Lazy-load tokenizer for local prompt tokenization.
+
+        Avoids hitting the vLLM server's chat.completions endpoint which blocks
+        during collective_rpc, serializing request arrival and killing throughput.
+        """
+        if self._tokenizer is None:
+            from transformers import AutoTokenizer
+            self._tokenizer = AutoTokenizer.from_pretrained(model)
+        return self._tokenizer
 
     async def rollout(
         self,
@@ -132,35 +143,16 @@ class MkvEnv(vf.Environment):
 
         # Get server URL from client
         oai_client = client.client if hasattr(client, "client") else client
-        base_url = str(oai_client.base_url).rstrip("/")
-        server_url = base_url.rsplit("/v1", 1)[0] if "/v1" in base_url else base_url
 
-        # Tokenize prompt via /tokenize
-        sa = dict(sampling_args or {})
-        extra_body = dict(sa.pop("extra_body", {}))
-        sa.pop("max_tokens", None)
-        sa.pop("n", None)
-
+        # Tokenize prompt locally — avoids hitting vLLM's scheduler which blocks
+        # during collective_rpc, serializing request arrival and killing throughput.
         try:
-            # Use standard chat completion to tokenize (same as SlidingWindowEnv window 0)
-            # but we only need the prompt_token_ids, not a generation
-            extra_body["return_token_ids"] = True
-            sa["logprobs"] = True
-            sa["max_completion_tokens"] = 1  # minimal gen, we just need prompt_token_ids
-
-            response: ChatCompletion = await client.chat.completions.create(
-                model=model, messages=prompt_messages,
-                extra_body=extra_body, **sa,
+            tokenizer = self._get_tokenizer(model)
+            original_prompt_ids = tokenizer.apply_chat_template(
+                prompt_messages, add_generation_prompt=True,
             )
-            original_prompt_ids = getattr(response, "prompt_token_ids", None)
-            if original_prompt_ids is None:
-                state["error"] = vf.ModelError("vLLM response missing prompt_token_ids")
-                state["is_completed"] = True
-                return state
-            original_prompt_ids = list(original_prompt_ids)
-
         except Exception as e:
-            state["error"] = vf.ModelError(str(e))
+            state["error"] = vf.ModelError(f"Local tokenization failed: {e}")
             state["is_completed"] = True
             return state
 

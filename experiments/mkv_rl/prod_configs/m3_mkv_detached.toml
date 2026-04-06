@@ -1,0 +1,54 @@
+# MKV-Detached: window=4096, stride=512, max_total=8192, lr=1e-6
+# Node 0: 4 GPU inference (DP=4)
+# Node 1: 4 GPU trainer (FSDP)
+
+max_steps = 600
+seq_len = 8192
+output_dir = "outputs/mkv_rl_mkv_detached_w4k_8k_klt0p01_v3"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 50
+resume_step = -1
+
+[wandb]
+project = "mkv-rl"
+name = "mkv-detached-w4k-8k-lr1e6-klt0p01-v3"
+
+[trainer]
+mkv_stride = 512
+
+[trainer.model]
+impl = "hf"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.loss]
+kl_tau = 0.01
+
+[trainer.optim]
+lr = 1e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 256
+rollouts_per_example = 8
+oversampling_factor = 1.0
+workers_per_env = 8
+
+[orchestrator.client]
+base_url = ["http://nid008332:8000/v1", "http://nid008332:8001/v1", "http://nid008332:8002/v1", "http://nid008332:8003/v1"]
+
+[orchestrator.sampling]
+max_tokens = 8192
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "mkv-env"
+args = { window_size = 4096, stride = 512, max_total_tokens = 8192, num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }

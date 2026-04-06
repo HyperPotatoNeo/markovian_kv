@@ -1,0 +1,62 @@
+# MKV-RL Method 2: Markovian Thinker (Token-Space Sliding Window)
+# Qwen3-4B-Instruct on rg-mix-env with sliding window generation.
+# Each window = one TrajectoryStep, branching strategy -> separate TrainingSample per window.
+#
+# 2-node setup (1-1 split):
+#   Node 0: vLLM inference (DP=4, 4 GPUs)
+#   Node 1: FSDP trainer (4 GPUs)
+#
+# Key differences from full_context:
+#   - seq_len = 4096 (each training sample is one window)
+#   - trajectory_strategy = "branching" (each window -> separate sample)
+#   - env = sliding-window-env (custom window loop)
+
+max_steps = 600
+seq_len = 8192
+output_dir = "outputs/mkv_rl_markov_thinker_w4k_klt0p01_v4"
+
+[model]
+name = "Qwen/Qwen3-4B-Instruct-2507"
+
+[ckpt]
+interval = 50
+resume_step = -1
+
+[wandb]
+project = "mkv-rl"
+name = "markov-thinker-w4k-klt0p01-v4"
+
+# Full FT — no LoRA
+[trainer.model]
+impl = "hf"
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.loss]
+kl_tau = 0.01
+
+[trainer.optim]
+lr = 1e-6
+weight_decay = 0.01
+betas1 = 0.9
+betas2 = 0.9
+max_norm = 1.0
+
+[orchestrator]
+batch_size = 256
+rollouts_per_example = 8
+trajectory_strategy = "branching"
+oversampling_factor = 1.0
+workers_per_env = 8
+
+[orchestrator.client]
+base_url = ["http://nid008541:8000/v1"]
+
+[orchestrator.sampling]
+max_tokens = 8192
+temperature = 1.0
+
+[[orchestrator.env]]
+id = "sliding-window-env"
+args = { window_size = 4096, stride = 512, max_total_tokens = 8192, num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }

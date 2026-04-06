@@ -27,25 +27,16 @@ from transformers import DynamicCache
 logger = logging.getLogger(__name__)
 
 
-def _get_kv_from_cache(cache: DynamicCache) -> tuple[list[Tensor], list[Tensor], int, int]:
-    """Extract key/value tensors and dimensions from a DynamicCache.
+def _get_kv_from_cache(cache: DynamicCache) -> tuple[list[Tensor], list[Tensor]]:
+    """Extract per-layer key/value tensors from a DynamicCache.
 
     Handles both old API (cache.key_cache) and new API (cache.layers[i].keys).
-
-    Returns:
-        keys: list of [seq, heads, dim] per layer
-        values: list of [seq, heads, dim] per layer
-        num_kv_heads, head_size
+    Returns per-layer tensors shaped [seq, heads, dim].
     """
     num_layers = len(cache)
 
     # Try new API first (transformers >= 4.49)
     if hasattr(cache, "layers") and len(cache.layers) > 0:
-        layer0 = cache.layers[0]
-        k0 = layer0.keys  # [batch, heads, seq, dim]
-        num_kv_heads = k0.shape[1]
-        head_size = k0.shape[3]
-
         keys = [
             cache.layers[l].keys[0].permute(1, 0, 2).contiguous()
             for l in range(num_layers)
@@ -56,10 +47,6 @@ def _get_kv_from_cache(cache: DynamicCache) -> tuple[list[Tensor], list[Tensor],
         ]
     # Fall back to old API
     elif hasattr(cache, "key_cache"):
-        k0 = cache.key_cache[0]  # [batch, heads, seq, dim]
-        num_kv_heads = k0.shape[1]
-        head_size = k0.shape[3]
-
         keys = [
             cache.key_cache[l][0].permute(1, 0, 2).contiguous()
             for l in range(num_layers)
@@ -71,7 +58,7 @@ def _get_kv_from_cache(cache: DynamicCache) -> tuple[list[Tensor], list[Tensor],
     else:
         raise RuntimeError(f"Unknown DynamicCache API: {type(cache)}")
 
-    return keys, values, num_kv_heads, head_size
+    return keys, values
 
 
 def segmented_forward_detached(
@@ -224,7 +211,7 @@ def segmented_forward_detached(
                 )
                 captured_kv.clear()
 
-                keys, values, num_kv_heads, head_size = _get_kv_from_cache(kv_cache)
+                keys, values = _get_kv_from_cache(kv_cache)
                 num_layers = len(keys)
                 kv_seq_len = keys[0].shape[0]
 
@@ -232,16 +219,22 @@ def segmented_forward_detached(
                 # Don't drop more than we have (edge case: short segments)
                 actual_stride = min(stride, asst_len)
 
+                # Drop the LAST entry (boundary token) from the suffix — the next
+                # segment will recompute it via boundary overlap. Without this trim,
+                # the boundary token would appear twice in the KV cache (once from
+                # the retained suffix, once recomputed by the next segment), creating
+                # a train/inference attention mismatch.
+                trim = 1  # boundary token
+
                 if actual_stride > 0:
                     evicted_cache = DynamicCache()
                     for l in range(num_layers):
-                        # Keep prompt KV + assistant KV after dropping first `actual_stride` entries
                         new_K = torch.cat(
-                            [keys[l][:prompt_len], keys[l][prompt_len + actual_stride:]],
+                            [keys[l][:prompt_len], keys[l][prompt_len + actual_stride:-trim]],
                             dim=0,
                         )
                         new_V = torch.cat(
-                            [values[l][:prompt_len], values[l][prompt_len + actual_stride:]],
+                            [values[l][:prompt_len], values[l][prompt_len + actual_stride:-trim]],
                             dim=0,
                         )
 
@@ -252,28 +245,28 @@ def segmented_forward_detached(
 
                         evicted_cache.update(new_K, new_V, l)
                 else:
-                    # Nothing to drop, just detach existing KV
+                    # Nothing to drop stride-wise, but still trim boundary token
                     evicted_cache = DynamicCache()
                     for l in range(num_layers):
-                        new_K = keys[l].permute(1, 0, 2).unsqueeze(0).detach()
-                        new_V = values[l].permute(1, 0, 2).unsqueeze(0).detach()
+                        new_K = keys[l][:-trim].permute(1, 0, 2).unsqueeze(0).detach()
+                        new_V = values[l][:-trim].permute(1, 0, 2).unsqueeze(0).detach()
                         evicted_cache.update(new_K, new_V, l)
 
-                new_kv_len = kv_seq_len - actual_stride
+                new_kv_len = kv_seq_len - actual_stride - trim
                 logger.debug(
-                    "KV eviction seg %d: kv_len %d -> %d (dropped %d assistant tokens), "
+                    "KV eviction seg %d: kv_len %d -> %d (dropped %d stride + %d boundary), "
                     "prompt=%d, retained_asst=%d",
                     seg_idx,
                     kv_seq_len,
                     new_kv_len,
                     actual_stride,
+                    trim,
                     prompt_len,
-                    asst_len - actual_stride,
+                    asst_len - actual_stride - trim,
                 )
 
                 del keys, values, kv_cache
                 past_key_values = evicted_cache
-                torch.cuda.empty_cache()
 
     finally:
         # Always restore use_cache and remove hook, even on error

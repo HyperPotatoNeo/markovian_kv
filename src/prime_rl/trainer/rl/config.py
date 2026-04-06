@@ -222,6 +222,17 @@ class RLTrainerConfig(BaseSettings):
         ),
     ] = None
 
+    mkv_window_total: Annotated[
+        int | None,
+        Field(
+            description="MKV-Full: total sliding window size (prompt + assistant tokens) "
+            "matching inference `window_size`. W_asst (assistant capacity) = "
+            "mkv_window_total - prompt_len. When set with mkv_stride, enables the M4 "
+            "FlexAttention single-pass path. None disables M4 (falls back to M3 if "
+            "mkv_stride is set, else standard forward).",
+        ),
+    ] = None
+
     max_concurrent_runs: Annotated[
         int,
         Field(
@@ -297,6 +308,18 @@ class RLTrainerConfig(BaseSettings):
             else:
                 self.model.fused_lm_head_chunk_size = 2048
 
+        return self
+
+    @model_validator(mode="after")
+    def mkv_full_requires_sdpa(self):
+        # M4 dispatches the dense block-sliding-window mask through HF's 4D
+        # attention_mask kwarg, which is only honored by the sdpa attention impl
+        # (flash_attention_2/3 ignore arbitrary 4D masks).
+        if self.mkv_window_total is not None:
+            if self.mkv_stride is None:
+                raise ValueError("mkv_window_total requires mkv_stride to also be set (M4)")
+            if self.model.attn != "sdpa":
+                raise ValueError("MKV-Full (mkv_window_total) requires model.attn='sdpa'")
         return self
 
     @model_validator(mode="after")
