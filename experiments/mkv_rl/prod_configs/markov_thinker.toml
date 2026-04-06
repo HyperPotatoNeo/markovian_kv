@@ -51,7 +51,7 @@ oversampling_factor = 1.0
 workers_per_env = 8
 
 [orchestrator.client]
-base_url = ["http://nid008541:8000/v1"]
+base_url = ["http://__INFERENCE_NODE__:8000/v1"]
 
 [orchestrator.sampling]
 max_tokens = 8192
@@ -59,4 +59,4 @@ temperature = 1.0
 
 [[orchestrator.env]]
 id = "sliding-window-env"
-args = { window_size = 4096, stride = 512, max_total_tokens = 8192, num_train_examples = 7500, num_eval_examples = 100, seed = 42, dataset_path = "/pscratch/sd/s/siddart2/datasets/rg_mix_7500" }
+args = { window_size = 4096, stride = 512, max_total_tokens = 8192, num_train_examples = 7500, num_eval_examples = 100, seed = 42 }
